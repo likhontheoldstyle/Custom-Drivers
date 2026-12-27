@@ -54,6 +54,21 @@ jobs:
           # archive dumps files at the extraction root, so no nesting.
           mkdir -p "$TC" "$CL" "$LB/bin"
 
+          # Repairs a tool that is missing, dangling (symlink to a name that
+          # was never extracted) or not executable, by dereferencing a real
+          # copy out of the clang package.
+          fix_tool() {
+            dst="$LB/bin/$1"; shift
+            if [ -f "$dst" ] && [ -x "$dst" ]; then return 0; fi
+            for src in "$@"; do
+              if [ -x "$src" ] && [ -f "$src" ]; then
+                rm -f "$dst"
+                cp -Lf "$src" "$dst" 2>/dev/null && chmod 755 "$dst" && return 0
+              fi
+            done
+            return 1
+          }
+
           # 1. clang itself — hard requirement.
           echo "clang revision: $CLANG_REV"
           curl -fsSL "$AOSP/$CLANG_REV.tar.gz" | tar xz -C "$CL"
@@ -69,22 +84,22 @@ jobs:
             echo "::warning::expected pattern: $CLANG_VER_RE — continuing"
           fi
 
-          # 2. lld / LLVM binutils — soft requirement. On any download or
-          #    extract failure, fall back to the tools shipped in $CL/bin.
+          # 2. lld / LLVM binutils — soft requirement, and note that
+          #    llvm-binutils-stable ships llvm-ar/nm/objcopy/objdump/strip
+          #    but NO ld.lld, so lld is always taken from the clang package.
           if ! curl -fsSL "$AOSP/llvm-binutils-stable.tar.gz" | tar xz -C "$LB"; then
             echo "::warning::llvm-binutils-stable failed; falling back to $CL/bin"
-            cp -a "$CL/bin/." "$LB/bin/" 2>/dev/null || true
           fi
+          cp -aL "$CL/bin/." "$LB/bin/" 2>/dev/null || true
 
-          # 3. Every LLVM tool we hand to kbuild must exist somewhere we
-          #    control, regardless of which branch above succeeded.
-          for t in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
-            if [ ! -x "$LB/bin/$t" ] && [ -x "$CL/bin/$t" ]; then
-              cp -a "$CL/bin/$t" "$LB/bin/$t" 2>/dev/null || true
-            fi
-            if [ ! -x "$LB/bin/$t" ] && [ ! -x "$CL/bin/$t" ]; then
-              echo "missing tool: $t"; exit 1
-            fi
+          # 3. Every tool kbuild needs must be a real, executable file.
+          fix_tool ld.lld "$CL/bin/ld.lld" "$CL/bin/lld" "$CL/bin/ld.lld.real" \
+            || { echo "no usable ld.lld in $CL/bin"; ls -l "$CL/bin" | grep -i lld || true; exit 1; }
+          for t in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
+            fix_tool "$t" "$CL/bin/$t" || { echo "missing tool: $t"; exit 1; }
+          done
+          for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
+            [ -x "$LB/bin/$t" ] || { echo "post-fix check failed: $t"; exit 1; }
           done
 
           # 4. Feature-probe the extra flags for *this* clang instead of
@@ -97,11 +112,14 @@ jobs:
             echo "KCFLAGS=-Wno-error" >> "$GITHUB_ENV"
           fi
 
-          # 5. Publish both dirs for the following steps and prove it works.
-          echo "$CL/bin" >> "$GITHUB_PATH"
+          # 5. Publish both dirs (clang last so it wins) and prove resolution.
+          #    GitHub prepends each written line, so the last one ends up first.
           echo "$LB/bin" >> "$GITHUB_PATH"
-          ls -l "$LB/bin" | head -20
-          "$LB/bin/ld.lld" --version | head -1
+          echo "$CL/bin" >> "$GITHUB_PATH"
+          export PATH="$CL/bin:$LB/bin:$PATH"
+          command -v clang && command -v ld.lld
+          clang --version | head -1
+          ld.lld --version | head -1
           # Ubuntu runner glibc needs no patch here; only Neutron clang wants
           # `./antman --patch=glibc` (never with --noconfirm).
 
