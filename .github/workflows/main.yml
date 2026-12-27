@@ -15,11 +15,6 @@ on:
         default: false
 
 env:
-  # CLANG_REV and CLANG_VER_RE are a pair: the download URL is derived from
-  # CLANG_REV, so changing the revision changes the URL with it. To move to
-  # clang 10.0.7 (what the device /proc/version was built with), set
-  #   CLANG_REV: clang-r377782d
-  #   CLANG_VER_RE: 'version 10\.0\.[0-9]+'
   CLANG_REV: clang-r365631c
   CLANG_VER_RE: 'version (9\.0\.8|10\.0\.[0-9]+)'
   AOSP: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release
@@ -32,8 +27,17 @@ jobs:
     steps:
       - name: Checkout (raw git clone, SHA-256 safe)
         run: |
-          git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" \
-            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          set -uo pipefail
+          URL="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git clone --depth=1 --branch "${{ inputs.kernel_branch }}" "$URL" . ; then
+            echo "checked out branch ${{ inputs.kernel_branch }}"
+          else
+            echo "::warning::branch ${{ inputs.kernel_branch }} not found in driver repo — falling back to default branch"
+            rm -rf ./* ./.git ./.github 2>/dev/null || true
+            git clone --depth=1 "$URL" .
+          fi
+          git rev-parse --short HEAD
+          ls -la
 
       - name: Host deps
         run: |
@@ -49,14 +53,7 @@ jobs:
           TC="$HOME/tc"
           CL="$TC/$CLANG_REV"
           LB="$TC/llvm-binutils"
-
-          # Both extraction roots must exist before tar runs; the gitiles
-          # archive dumps files at the extraction root, so no nesting.
           mkdir -p "$TC" "$CL" "$LB/bin"
-
-          # Repairs a tool that is missing, dangling (symlink to a name that
-          # was never extracted) or not executable, by dereferencing a real
-          # copy out of the clang package.
           fix_tool() {
             dst="$LB/bin/$1"; shift
             if [ -f "$dst" ] && [ -x "$dst" ]; then return 0; fi
@@ -68,31 +65,21 @@ jobs:
             done
             return 1
           }
-
-          # 1. clang itself — hard requirement.
           echo "clang revision: $CLANG_REV"
           curl -fsSL "$AOSP/$CLANG_REV.tar.gz" | tar xz -C "$CL"
           [ -x "$CL/bin/clang" ] || { echo "clang archive did not extract"; exit 1; }
-
           CLANG_LINE="$("$CL/bin/clang" --version | head -1)"
           echo "$CLANG_LINE"
           if echo "$CLANG_LINE" | grep -Eq "$CLANG_VER_RE"; then
             echo "clang matches $CLANG_REV ($CLANG_VER_RE)"
           else
-            # Not fatal: module ABI does not depend on the compiler version.
             echo "::warning::unexpected clang for $CLANG_REV: $CLANG_LINE"
             echo "::warning::expected pattern: $CLANG_VER_RE — continuing"
           fi
-
-          # 2. lld / LLVM binutils — soft requirement, and note that
-          #    llvm-binutils-stable ships llvm-ar/nm/objcopy/objdump/strip
-          #    but NO ld.lld, so lld is always taken from the clang package.
           if ! curl -fsSL "$AOSP/llvm-binutils-stable.tar.gz" | tar xz -C "$LB"; then
             echo "::warning::llvm-binutils-stable failed; falling back to $CL/bin"
           fi
           cp -aL "$CL/bin/." "$LB/bin/" 2>/dev/null || true
-
-          # 3. Every tool kbuild needs must be a real, executable file.
           fix_tool ld.lld "$CL/bin/ld.lld" "$CL/bin/lld" "$CL/bin/ld.lld.real" \
             || { echo "no usable ld.lld in $CL/bin"; ls -l "$CL/bin" | grep -i lld || true; exit 1; }
           for t in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
@@ -101,9 +88,6 @@ jobs:
           for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
             [ -x "$LB/bin/$t" ] || { echo "post-fix check failed: $t"; exit 1; }
           done
-
-          # 4. Feature-probe the extra flags for *this* clang instead of
-          #    hardcoding them: -mno-outline-atomics only exists on clang 12+.
           if "$CL/bin/clang" --target=aarch64-linux-gnu -mno-outline-atomics \
                -E -x c /dev/null >/dev/null 2>&1; then
             echo "KCFLAGS=-mno-outline-atomics -Wno-error" >> "$GITHUB_ENV"
@@ -111,17 +95,12 @@ jobs:
             echo "::warning::-mno-outline-atomics unsupported, dropping it"
             echo "KCFLAGS=-Wno-error" >> "$GITHUB_ENV"
           fi
-
-          # 5. Publish both dirs (clang last so it wins) and prove resolution.
-          #    GitHub prepends each written line, so the last one ends up first.
           echo "$LB/bin" >> "$GITHUB_PATH"
           echo "$CL/bin" >> "$GITHUB_PATH"
           export PATH="$CL/bin:$LB/bin:$PATH"
           command -v clang && command -v ld.lld
           clang --version | head -1
           ld.lld --version | head -1
-          # Ubuntu runner glibc needs no patch here; only Neutron clang wants
-          # `./antman --patch=glibc` (never with --noconfirm).
 
       - name: Verify device config
         run: test -s configs/device.config || { echo "configs/device.config missing"; exit 1; }
@@ -144,15 +123,77 @@ jobs:
           fi
           mkdir -p "$O"
           cp configs/device.config "$O/.config"
-          # Clear the build-host suffix, then set the exact device vermagic.
-          scripts/config --file "$O/.config" --disable LOCALVERSION_AUTO
-          scripts/config --file "$O/.config" --set-str LOCALVERSION "-perf-g1a6087bc0325-dirty"
-          scripts/config --file "$O/.config" -e MODVERSIONS -e MODULE_UNLOAD -e TRACEPOINTS -e KALLSYMS_ALL
-          make -C "$K" O="$O" ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            HOSTCC=gcc HOSTCXX=g++ olddefconfig
-          grep -q "^CONFIG_LOCALVERSION=\"-perf-g1a6087bc0325-dirty\"$" "$O/.config" \
-            || { echo "LOCALVERSION not applied"; exit 1; }
+
+          # --- deterministic text edits first (no kconfig binaries needed) ---
+          force_y() {
+            opt="$1"
+            grep -q "^$opt=y$" "$O/.config" && return 0
+            sed -i "/^$opt=/d;/^# $opt is not set$/d" "$O/.config"
+            printf '%s=y\n' "$opt" >> "$O/.config"
+          }
+          force_n() {
+            opt="$1"
+            grep -q "^# $opt is not set$" "$O/.config" && return 0
+            sed -i "/^$opt=/d;/^# $opt is not set$/d" "$O/.config"
+            printf '# %s is not set\n' "$opt" >> "$O/.config"
+          }
+          set_localversion() {
+            sed -i '/^CONFIG_LOCALVERSION=/d' "$O/.config"
+            printf 'CONFIG_LOCALVERSION="-perf-g1a6087bc0325-dirty"\n' >> "$O/.config"
+          }
+
+          force_n CONFIG_LOCALVERSION_AUTO
+          set_localversion
+
+          MK="make -C $K O=$O ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=gcc HOSTCXX=g++"
+
+          # normalize the seeded config before touching it with kconfig helpers
+          $MK olddefconfig
+
+          # --- kconfig helper, with $K/scripts/config (NOT repo-root scripts/config) ---
+          CFG="$K/scripts/config"
+          if [ -x "$CFG" ] && [ ! -x "$K/scripts/kconfig/conf" ]; then
+            make -C "$K" HOSTCC=gcc HOSTCXX=g++ scripts/kconfig/conf >/dev/null 2>&1 || true
+          fi
+          run_cfg() {
+            [ -x "$CFG" ] || return 1
+            [ -x "$K/scripts/kconfig/conf" ] || return 1
+            "$CFG" --file "$O/.config" "$@"
+          }
+
+          if run_cfg --disable LOCALVERSION_AUTO; then
+            echo "LOCALVERSION_AUTO disabled via \$K/scripts/config"
+          else
+            echo "::warning::$CFG unavailable — sed fallback for LOCALVERSION_AUTO"
+            force_n CONFIG_LOCALVERSION_AUTO
+          fi
+          if run_cfg --set-str LOCALVERSION "-perf-g1a6087bc0325-dirty"; then
+            echo "LOCALVERSION set via \$K/scripts/config"
+          else
+            echo "::warning::$CFG unavailable — sed fallback for LOCALVERSION"
+            set_localversion
+          fi
+          if run_cfg -e MODVERSIONS -e MODULE_UNLOAD -e TRACEPOINTS -e KALLSYMS_ALL; then
+            echo "required options enabled via \$K/scripts/config"
+          else
+            echo "::warning::$CFG unavailable — sed fallback for required options"
+            force_y CONFIG_MODVERSIONS
+            force_y CONFIG_MODULE_UNLOAD
+            force_y CONFIG_TRACEPOINTS
+            force_y CONFIG_KALLSYMS_ALL
+          fi
+
+          # re-normalize after the edits, then hard-verify
+          $MK olddefconfig
+
+          grep -q '^CONFIG_LOCALVERSION="-perf-g1a6087bc0325-dirty"$' "$O/.config" \
+            || { echo "LOCALVERSION not applied"; grep -n 'LOCALVERSION' "$O/.config"; exit 1; }
+          grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" \
+            || { echo "MODVERSIONS not applied"; exit 1; }
+          grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" \
+            && { echo "LOCALVERSION_AUTO still enabled"; exit 1; }
+          echo "config OK: $(grep -c . "$O/.config") lines"
 
       - name: Build kernel side (real Module.symvers)
         run: |
@@ -179,6 +220,7 @@ jobs:
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
             OBJDUMP=llvm-objdump STRIP=llvm-strip \
             KCFLAGS="$KCFLAGS" modules
+          test -s rtdev.ko || { echo "rtdev.ko not produced in $PWD"; ls -l; exit 1; }
           llvm-strip --strip-debug rtdev.ko
           cp rtdev.ko rtdev.ko.raw
 
@@ -189,6 +231,7 @@ jobs:
             -subj "/CN=rtdev/" -outform PEM -out key.pem -keyout key.pem
           cp key.pem cert.pem
           "${{ runner.temp }}/k/scripts/sign-file" sha512 key.pem cert.pem rtdev.ko
+          test -s rtdev.ko || { echo "signing clobbered rtdev.ko"; exit 1; }
 
       - name: Auto-verify
         run: |
@@ -212,14 +255,26 @@ jobs:
           grep -q 'rtdev_node' <(readelf -p .modinfo rtdev.ko) || { echo "param missing"; exit 1; }
 
       - name: Package loader
-        run: bash scripts/make_loader.sh rtdev.ko rtdev-loader.sh
+        run: |
+          set -euo pipefail
+          bash scripts/make_loader.sh rtdev.ko rtdev-loader.sh
+          test -s rtdev-loader.sh || { echo "loader script not generated"; ls -l; exit 1; }
+          sh -n rtdev-loader.sh || { echo "loader script syntax error"; exit 1; }
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for f in rtdev.ko rtdev-loader.sh key.pem; do
+            test -s "$f" || { echo "missing artifact: $f (cwd=$PWD)"; ls -l; exit 1; }
+            cp -f "$f" dist/
+          done
+          ls -l dist
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: rtdev-${{ inputs.kernel_branch }}
-          path: |
-            rtdev.ko
-            rtdev-loader.sh
-            key.pem
+          path: dist/
+          if-no-files-found: error
           retention-days: 30
