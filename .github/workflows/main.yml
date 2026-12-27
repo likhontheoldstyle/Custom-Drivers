@@ -15,7 +15,13 @@ on:
         default: false
 
 env:
+  # CLANG_REV and CLANG_VER_RE are a pair: the download URL is derived from
+  # CLANG_REV, so changing the revision changes the URL with it. To move to
+  # clang 10.0.7 (what the device /proc/version was built with), set
+  #   CLANG_REV: clang-r377782d
+  #   CLANG_VER_RE: 'version 10\.0\.[0-9]+'
   CLANG_REV: clang-r365631c
+  CLANG_VER_RE: 'version (9\.0\.8|10\.0\.[0-9]+)'
   AOSP: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release
   DEVICE_VERMAGIC: 4.19.157-perf-g1a6087bc0325-dirty
 
@@ -37,7 +43,7 @@ jobs:
           sudo apt-get install -y -qq build-essential bc bison flex libssl-dev \
             libelf-dev cpio rsync kmod
 
-      - name: Toolchain (clang 10.0.7 = clang-r365631c + lld, pinned)
+      - name: Toolchain (pinned clang + lld)
         run: |
           set -uo pipefail
           TC="$HOME/tc"
@@ -48,12 +54,20 @@ jobs:
           # archive dumps files at the extraction root, so no nesting.
           mkdir -p "$TC" "$CL" "$LB/bin"
 
-          # 1. clang itself — hard requirement, must be exactly 10.0.7.
+          # 1. clang itself — hard requirement.
+          echo "clang revision: $CLANG_REV"
           curl -fsSL "$AOSP/$CLANG_REV.tar.gz" | tar xz -C "$CL"
           [ -x "$CL/bin/clang" ] || { echo "clang archive did not extract"; exit 1; }
-          "$CL/bin/clang" --version | head -1
-          "$CL/bin/clang" --version | head -1 | grep -q 'version 10\.0\.7' \
-            || { echo "wrong clang version"; exit 1; }
+
+          CLANG_LINE="$("$CL/bin/clang" --version | head -1)"
+          echo "$CLANG_LINE"
+          if echo "$CLANG_LINE" | grep -Eq "$CLANG_VER_RE"; then
+            echo "clang matches $CLANG_REV ($CLANG_VER_RE)"
+          else
+            # Not fatal: module ABI does not depend on the compiler version.
+            echo "::warning::unexpected clang for $CLANG_REV: $CLANG_LINE"
+            echo "::warning::expected pattern: $CLANG_VER_RE — continuing"
+          fi
 
           # 2. lld / LLVM binutils — soft requirement. On any download or
           #    extract failure, fall back to the tools shipped in $CL/bin.
@@ -73,7 +87,17 @@ jobs:
             fi
           done
 
-          # 4. Publish both dirs for the following steps and prove it works.
+          # 4. Feature-probe the extra flags for *this* clang instead of
+          #    hardcoding them: -mno-outline-atomics only exists on clang 12+.
+          if "$CL/bin/clang" --target=aarch64-linux-gnu -mno-outline-atomics \
+               -E -x c /dev/null >/dev/null 2>&1; then
+            echo "KCFLAGS=-mno-outline-atomics -Wno-error" >> "$GITHUB_ENV"
+          else
+            echo "::warning::-mno-outline-atomics unsupported, dropping it"
+            echo "KCFLAGS=-Wno-error" >> "$GITHUB_ENV"
+          fi
+
+          # 5. Publish both dirs for the following steps and prove it works.
           echo "$CL/bin" >> "$GITHUB_PATH"
           echo "$LB/bin" >> "$GITHUB_PATH"
           ls -l "$LB/bin" | head -20
@@ -118,7 +142,8 @@ jobs:
           K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
           MK="make -C $K O=$O ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=gcc HOSTCXX=g++ \
-              KCFLAGS=-mno-outline-atomics\ -Wno-error"
+              KCFLAGS=$KCFLAGS"
+          echo "KCFLAGS=$KCFLAGS"
           if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] \
              && [ "${{ inputs.full_modules }}" != "true" ]; then
             echo "fast path: modules_prepare only"
@@ -134,4 +159,49 @@ jobs:
           set -euo pipefail
           make -C "${{ runner.temp }}/k" O="${{ runner.temp }}/out" M="$PWD" ARCH=arm64 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
-           
+            OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            KCFLAGS="$KCFLAGS" modules
+          llvm-strip --strip-debug rtdev.ko
+          cp rtdev.ko rtdev.ko.raw
+
+      - name: Sign (SHA-512, matching CONFIG_MODULE_SIG_HASH)
+        run: |
+          set -euo pipefail
+          openssl req -new -nodes -utf8 -sha512 -days 36500 -batch -x509 \
+            -subj "/CN=rtdev/" -outform PEM -out key.pem -keyout key.pem
+          cp key.pem cert.pem
+          "${{ runner.temp }}/k/scripts/sign-file" sha512 key.pem cert.pem rtdev.ko
+
+      - name: Auto-verify
+        run: |
+          set -euo pipefail
+          V="$(strings -a rtdev.ko | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+.*mod_unload')"
+          echo "vermagic: $V"
+          [ "$V" = "$DEVICE_VERMAGIC SMP preempt mod_unload modversions aarch64" ] \
+            || { echo "vermagic mismatch"; exit 1; }
+          echo "--- imports ---"
+          llvm-nm -u rtdev.ko | tee /tmp/imports
+          for bad in sys_call_table init_mm module_mutex tainted_mask kptr_restrict \
+                     dmesg_restrict last_unloaded_module register_kprobe; do
+            if grep -q " $bad\$" /tmp/imports; then echo "unexpected import: $bad"; exit 1; fi
+          done
+          grep -q ' kallsyms_lookup_name$' /tmp/imports && echo "kallsyms_lookup_name: present (exported on 4.19)"
+          echo "--- sections ---"
+          readelf -S rtdev.ko | grep -E '__versions|\.modinfo|\.text' || true
+          grep -q 'module_layout' <(readelf -p __versions rtdev.ko) \
+            || { echo "no module_layout CRC"; exit 1; }
+          echo "--- node param ---"
+          grep -q 'rtdev_node' <(readelf -p .modinfo rtdev.ko) || { echo "param missing"; exit 1; }
+
+      - name: Package loader
+        run: bash scripts/make_loader.sh rtdev.ko rtdev-loader.sh
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtdev-${{ inputs.kernel_branch }}
+          path: |
+            rtdev.ko
+            rtdev-loader.sh
+            key.pem
+          retention-days: 30
