@@ -48,7 +48,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev \
-            cpio rsync kmod libncurses5 libtinfo5 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            cpio rsync kmod libncurses5 libtinfo5 pkg-config openssl \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          pkg-config --libs libcrypto
 
       - name: Toolchain
         run: |
@@ -165,9 +167,30 @@ jobs:
       - name: Sign
         run: |
           set -euo pipefail
+          K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
+          mkdir -p "$O/scripts"
+          SF="$O/scripts/sign-file"
+          if [ ! -x "$SF" ]; then
+            echo "::warning::$SF missing — trying 'make scripts'"
+            make -C "$K" O="$O" HOSTCC=gcc HOSTCXX=g++ \
+              HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" scripts >/dev/null 2>&1 || true
+          fi
+          if [ ! -x "$SF" ]; then
+            SF="$K/scripts/sign-file"
+          fi
+          if [ ! -x "$SF" ]; then
+            echo "::warning::sign-file not built — compiling from $K/scripts/sign-file.c"
+            [ -f "$K/scripts/sign-file.c" ] || { echo "sign-file.c missing"; exit 1; }
+            LIBS="$(pkg-config --cflags --libs libcrypto 2>/dev/null || echo -lcrypto)"
+            gcc -O2 -Wall -o "$O/scripts/sign-file" "$K/scripts/sign-file.c" $LIBS \
+              || { echo "sign-file compile failed"; exit 1; }
+            SF="$O/scripts/sign-file"
+          fi
+          [ -x "$SF" ] || { echo "no usable sign-file"; exit 1; }
+          echo "using $SF"
           openssl req -new -nodes -utf8 -sha512 -days 36500 -batch -x509 -subj "/CN=rtdev/" -outform PEM -out key.pem -keyout key.pem
           cp key.pem cert.pem
-          "${{ runner.temp }}/k/scripts/sign-file" sha512 key.pem cert.pem rtdev.ko
+          "$SF" sha512 key.pem cert.pem rtdev.ko
           test -s rtdev.ko || { echo "signing clobbered rtdev.ko"; exit 1; }
 
       - name: Auto-verify
