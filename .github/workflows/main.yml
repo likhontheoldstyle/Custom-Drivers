@@ -127,7 +127,8 @@ jobs:
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-              HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" "$@"
+              HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
+              KCFLAGS="$KCFLAGS" "$@"
           }
           fy() { grep -q "^$1=y$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '%s=y\n' "$1" >> "$O/.config"; }
           fn() { grep -q "^# $1 is not set$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '# %s is not set\n' "$1" >> "$O/.config"; }
@@ -150,6 +151,13 @@ jobs:
           grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" || { echo "MODVERSIONS not applied"; exit 1; }
           grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" && { echo "LOCALVERSION_AUTO still on"; exit 1; }
           grep -q '^CONFIG_KGDB=y$' "$O/.config" && { echo "KGDB still on"; exit 1; }
+
+          # ---- utsrelease.h only exists after prepare/modules_prepare ----
+          # Generate it here so a vermagic problem fails next to its build log
+          # instead of surfacing later inside Auto-verify.
+          kmk modules_prepare || { echo "modules_prepare failed"; exit 1; }
+          test -s "$O/include/generated/utsrelease.h" \
+            || { echo "utsrelease.h still missing after modules_prepare"; ls -l "$O/include/generated" 2>/dev/null; exit 1; }
           grep -q "UTS_RELEASE \"$DEVICE_VERMAGIC\"" "$O/include/generated/utsrelease.h" \
             || { echo "utsrelease mismatch:"; cat "$O/include/generated/utsrelease.h"; exit 1; }
           echo "utsrelease: $(grep UTS_RELEASE "$O/include/generated/utsrelease.h")"
