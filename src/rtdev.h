@@ -23,12 +23,15 @@
 #define RTDEV_MAX_TASKS 64
 #define RTDEV_STEALTH_DELAY_MS 300
 
-/* Symbols that are not exported on 4.19: resolved once through
- * kallsyms_lookup_name (which *is* exported on 4.19) so the .ko itself
- * imports nothing exotic and never needs an on-device ELF patcher.
+/* Symbols that are NOT exported on this 4.19 build. All of them are resolved
+ * once through kallsyms_lookup_name (exported on 4.19), so the .ko imports
+ * none of them and modpost never leaves a dangling U entry for them.
+ * init_mm is here only because pgd_offset_k() expands to &init_mm; the
+ * page-table walk below uses pgd_offset(mm, addr) with this value instead.
  */
 struct rtdev_ksyms {
 	unsigned long sys_call_table;
+	unsigned long init_mm;
 	unsigned long modules;
 	unsigned long module_mutex;
 	unsigned long tainted_mask;
