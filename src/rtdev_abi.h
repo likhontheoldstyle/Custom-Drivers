@@ -159,7 +159,7 @@ typedef struct _HOOK_STATUS {
 	u64 target_addr;
 	u32 rot[3];
 	u32 stack_rot[3];
-	u32 stack_count<｜begin▁of▁sentence｜>## ;
+	u32 stack_count;
 	u32 stack_offset;
 	u64 hit_count;
 	u64 captured_x0;
