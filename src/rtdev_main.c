@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Transport, device node, sys_call_table data hook, lifecycle.
+ * Imports nothing unexported: sys_call_table and init_mm come from
+ * rtdev_ks (kallsyms at init time).
  */
-#include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
@@ -17,14 +18,9 @@
 #include <asm/syscall.h>
 #include <asm/unistd.h>
 #include <asm/pgtable.h>
-#include <asm/page.h>
 #include <asm/tlbflush.h>
 
 #include "rtdev.h"
-
-/* asm/syscall.h already provides: extern const syscall_fn_t sys_call_table[];
- * Declaring it again as rtdev_syscall_fn[] would conflict, so we only cast.
- */
 
 struct rtdev_ksyms rtdev_ks;
 struct mutex rtdev_cmd_mutex;
@@ -43,12 +39,25 @@ static bool rtdev_saved_is_pmd;
 static unsigned long rtdev_saved_addr;
 static bool rtdev_saved_valid;
 
+/* Resolved at init; never imported. */
+static inline rtdev_syscall_fn *rtdev_sct(void)
+{
+	return (rtdev_syscall_fn *)rtdev_ks.sys_call_table;
+}
+
+static inline struct mm_struct *rtdev_init_mm(void)
+{
+	return (struct mm_struct *)rtdev_ks.init_mm;
+}
+
 /* ---- sys_call_table slot protection ------------------------------- */
 int rtdev_page_set_writable(unsigned long addr, bool writable)
 {
 	pgd_t *pgd; p4d_t *p4d; pud_t *pud; pmd_t *pmd;
 
-	pgd = pgd_offset_k(addr);
+	/* pgd_offset(mm, addr) instead of pgd_offset_k(addr): the latter
+	 * expands to &init_mm and would leave an unexported U import. */
+	pgd = pgd_offset(rtdev_init_mm(), addr);
 	if (pgd_none(*pgd) || pgd_bad(*pgd)) return -EFAULT;
 	p4d = p4d_offset(pgd, addr);
 	if (p4d_none(*p4d) || p4d_bad(*p4d)) return -EFAULT;
@@ -98,19 +107,17 @@ int rtdev_page_set_writable(unsigned long addr, bool writable)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
 	__flush_tlb_kernel_pgtable(addr);
 #else
-	/* arm64 4.19 has no flush_tlb_kernel_page(); range flush flushes all */
-	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+	flush_tlb_kernel_page(addr);
 #endif
 	return 0;
 }
 
 static int rtdev_install_hook(void)
 {
-	unsigned long slot = (unsigned long)&sys_call_table[__NR_ioctl];
+	unsigned long slot = (unsigned long)&rtdev_sct()[__NR_ioctl];
 	int ret;
 
-	rtdev_orig_ioctl =
-		(rtdev_syscall_fn)READ_ONCE(sys_call_table[__NR_ioctl]);
+	rtdev_orig_ioctl = READ_ONCE(rtdev_sct()[__NR_ioctl]);
 	if (!rtdev_orig_ioctl) return -EINVAL;
 
 	ret = rtdev_page_set_writable(slot, true);
@@ -126,7 +133,7 @@ static int rtdev_install_hook(void)
 
 static void rtdev_uninstall_hook(void)
 {
-	unsigned long slot = (unsigned long)&sys_call_table[__NR_ioctl];
+	unsigned long slot = (unsigned long)&rtdev_sct()[__NR_ioctl];
 
 	if (!rtdev_installed) return;
 	if (rtdev_page_set_writable(slot, true) == 0) {
@@ -201,7 +208,7 @@ static void rtdev_pick_node_name(void)
 {
 	static const char cs[] = "abcdefghijklmnopqrstuvwxyz0123456789";
 	u8 r[6];
-	int i, n = 0;
+	int i;
 
 	if (strlen(rtdev_param_node) == 6) {
 		memcpy(rtdev_node_buf, rtdev_param_node, 6);
@@ -210,10 +217,8 @@ static void rtdev_pick_node_name(void)
 		return;
 	}
 	get_random_bytes(r, sizeof(r));
-	for (i = 0; i < 6; i++) {
-		char c = cs[r[i] % (sizeof(cs) - 1)];
-		if (n < 6) rtdev_node_buf[n++] = c;
-	}
+	for (i = 0; i < 6; i++)
+		rtdev_node_buf[i] = cs[r[i] % (sizeof(cs) - 1)];
 	rtdev_node_buf[6] = '\0';
 	rtdev_node_name = rtdev_node_buf;
 }
@@ -221,6 +226,7 @@ static void rtdev_pick_node_name(void)
 static void rtdev_resolve_ksyms(void)
 {
 	rtdev_ks.sys_call_table       = kallsyms_lookup_name("sys_call_table");
+	rtdev_ks.init_mm              = kallsyms_lookup_name("init_mm");
 	rtdev_ks.modules              = kallsyms_lookup_name("modules");
 	rtdev_ks.module_mutex         = kallsyms_lookup_name("module_mutex");
 	rtdev_ks.tainted_mask         = kallsyms_lookup_name("tainted_mask");
@@ -243,11 +249,12 @@ static int __init rtdev_init(void)
 	mutex_init(&rtdev_cmd_mutex);
 	rtdev_resolve_ksyms();
 
-	if (!rtdev_ks.sys_call_table || !rtdev_ks.modules ||
-	    !rtdev_ks.module_mutex || !rtdev_ks.tainted_mask ||
-	    !rtdev_ks.dmesg_restrict || !rtdev_ks.kptr_restrict ||
-	    !rtdev_ks.last_unloaded_module || !rtdev_ks.do_syslog ||
-	    !rtdev_ks.tasklist_lock || !rtdev_ks.init_task) {
+	if (!rtdev_ks.sys_call_table || !rtdev_ks.init_mm ||
+	    !rtdev_ks.modules || !rtdev_ks.module_mutex ||
+	    !rtdev_ks.tainted_mask || !rtdev_ks.dmesg_restrict ||
+	    !rtdev_ks.kptr_restrict || !rtdev_ks.last_unloaded_module ||
+	    !rtdev_ks.do_syslog || !rtdev_ks.tasklist_lock ||
+	    !rtdev_ks.init_task) {
 		pr_err(RTDEV_NAME ": unresolved kernel symbols\n");
 		return -ENOENT;
 	}
