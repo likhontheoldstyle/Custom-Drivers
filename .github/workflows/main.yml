@@ -147,20 +147,30 @@ jobs:
             || { echo "::warning::sed fallback options"; fy CONFIG_MODVERSIONS; fy CONFIG_MODULE_UNLOAD; fy CONFIG_TRACEPOINTS; fy CONFIG_KALLSYMS_ALL; fn CONFIG_KGDB; fn CONFIG_DEBUG_INFO; }
           kmk olddefconfig
 
+          # ---- utsrelease.h only exists after prepare ----
+          # Force-regenerate it: a stale include/generated or an "up to date"
+          # .config target otherwise leaves the file missing while prepare
+          # reports success. Fail here, next to the prepare log, not later.
+          rm -f "$O/include/generated/utsrelease.h"
+          kmk prepare || { echo "prepare failed"; exit 1; }
+          if [ ! -s "$O/include/generated/utsrelease.h" ]; then
+            echo "::warning::prepare did not emit utsrelease.h — forcing the target"
+            kmk include/generated/utsrelease.h || true
+          fi
+          if [ ! -s "$O/include/generated/utsrelease.h" ]; then
+            echo "utsrelease.h still missing after prepare"
+            ls -l "$O/include/generated" 2>/dev/null || true
+            ls -l "$O/include/config/kernel.release" 2>/dev/null || true
+            exit 1
+          fi
+          grep -q "UTS_RELEASE \"$DEVICE_VERMAGIC\"" "$O/include/generated/utsrelease.h" \
+            || { echo "utsrelease mismatch:"; cat "$O/include/generated/utsrelease.h"; exit 1; }
+          echo "utsrelease: $(grep UTS_RELEASE "$O/include/generated/utsrelease.h")"
+
           grep -q "^CONFIG_LOCALVERSION=\"$LOCALVER\"$" "$O/.config" || { echo "LOCALVERSION not applied"; exit 1; }
           grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" || { echo "MODVERSIONS not applied"; exit 1; }
           grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" && { echo "LOCALVERSION_AUTO still on"; exit 1; }
           grep -q '^CONFIG_KGDB=y$' "$O/.config" && { echo "KGDB still on"; exit 1; }
-
-          # ---- utsrelease.h only exists after prepare/modules_prepare ----
-          # Generate it here so a vermagic problem fails next to its build log
-          # instead of surfacing later inside Auto-verify.
-          kmk modules_prepare || { echo "modules_prepare failed"; exit 1; }
-          test -s "$O/include/generated/utsrelease.h" \
-            || { echo "utsrelease.h still missing after modules_prepare"; ls -l "$O/include/generated" 2>/dev/null; exit 1; }
-          grep -q "UTS_RELEASE \"$DEVICE_VERMAGIC\"" "$O/include/generated/utsrelease.h" \
-            || { echo "utsrelease mismatch:"; cat "$O/include/generated/utsrelease.h"; exit 1; }
-          echo "utsrelease: $(grep UTS_RELEASE "$O/include/generated/utsrelease.h")"
           echo "config OK"
           echo "preempt state: $(grep -E '^CONFIG_PREEMPT(_RT)?=' "$O/.config" || echo 'none set')"
 
