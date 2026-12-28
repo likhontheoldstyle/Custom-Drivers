@@ -23,8 +23,13 @@ env:
   CLANG_VER_RE: 'version (10\.0\.[0-9]+|11\.0\.[0-9]+|12\.0\.[0-9]+)'
   AOSP: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release
   TC_VER: r383902b-3
-  CFG_VER: v6
+  CFG_VER: v7
   LOCALVER: -perf-g1a6087bc0325-dirty
+  # GNU ld, not ld.lld: genksyms leaves a few __crc_* undefined and lld
+  # rejects R_AARCH64_ABS32 against them in a -pie link ("recompile with
+  # -fPIC"). The device was linked with GNU ld 2.27 anyway, so this is both
+  # the fix and the closer match.
+  KLD: aarch64-linux-gnu-ld
 
 jobs:
   build:
@@ -73,6 +78,9 @@ jobs:
           for t in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do fix "$t" "$CL/bin/$t" || { echo "missing $t"; exit 1; }; done
           for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do [ -x "$LB/bin/$t" ] || { echo "post-fix check failed: $t"; exit 1; }; done
           echo "target triple: $("$CL/bin/clang" --target="$CLANG_TRIPLE" -dumpmachine)"
+          command -v "$KLD" || { echo "missing kernel linker $KLD"; exit 1; }
+          "$KLD" --version | head -1
+          echo "kernel linker: $(command -v "$KLD")"
           KF="-Wno-error"
           "$CL/bin/clang" --target="$CLANG_TRIPLE" -mno-outline-atomics -E -x c /dev/null >/dev/null 2>&1 \
             && KF="-mno-outline-atomics $KF" || echo "::warning::-mno-outline-atomics dropped"
@@ -136,9 +144,11 @@ jobs:
           echo "tree dirty lines: [$dirty]"
           [ -z "$dirty" ] || echo "::warning::tree still dirty (guarded by .scmversion)"
 
+          # LD is the GNU linker so CONFIG_LD_IS_LLD is resolved to n and
+          # matches what the build steps actually invoke.
           kmk() {
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
-              CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
+              CC=clang LD="$KLD" AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
               KCFLAGS="$KCFLAGS" "$@"
@@ -217,6 +227,7 @@ jobs:
               || { echo "auto.conf still lacks CONFIG_MODVERSIONS"; grep -n MODVERSION "$O/include/config/auto.conf" || true; exit 1; }
           fi
           echo "auto.conf MODVERSIONS: $(grep '^CONFIG_MODVERSIONS=' "$O/include/config/auto.conf")"
+          echo "LD_IS_LLD: $(grep -E '^CONFIG_LD_IS_LLD=' "$O/.config" || echo 'not set (GNU ld)')"
           echo "config OK"
           echo "preempt state: $(grep -E '^CONFIG_PREEMPT(_RT)?=' "$O/.config" || echo 'none set')"
 
@@ -224,7 +235,7 @@ jobs:
         run: |
           set -uo pipefail
           K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
-          echo "triple=$(clang --target="$CLANG_TRIPLE" -dumpmachine) AS=$AS"
+          echo "triple=$(clang --target="$CLANG_TRIPLE" -dumpmachine) AS=$AS LD=$KLD"
           echo "KCFLAGS=$KCFLAGS  HOSTCFLAGS=$HOSTCFLAGS"
 
           # Headroom. A clang 4.19 build is memory hungry and the runner is
@@ -250,17 +261,17 @@ jobs:
           LOG="$O/kbuild.log"; : > "$LOG"
           mk() {
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
-              CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
+              CC=clang LD="$KLD" AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-              KCFLAGS="$KCFLAGS" CONFIG_MODVERSIONS=y "$@"
+              KCFLAGS="$KCFLAGS" CONFIG_MODVERSIONS=y KBUILD_LDFLAGS="-Bsymbolic" "$@"
           }
           # tee the full log to disk so the real 'error:' line is never lost
           # to interleaved -j output, and surface it when something fails
           run_mk() { set +e; mk "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e; return $rc; }
           diag() {
             echo "::group::diagnostics"
-            grep -n -i -m 60 -E 'error:|fatal error|Error [0-9]+$|Killed|No space left|internal compiler error|ld\.lld: error|out of memory|cannot find|No such file' "$LOG" || echo "(no error-like line matched)"
+            grep -n -i -m 60 -E 'error:|fatal error|Error [0-9]+$|Killed|No space left|internal compiler error|ld\.lld: error|relocation R_AARCH64|cannot be used against symbol|out of memory|cannot find|No such file' "$LOG" || echo "(no error-like line matched)"
             echo "--- last 80 log lines ---"
             tail -n 80 "$LOG"
             free -h || true
@@ -284,6 +295,10 @@ jobs:
             if ! run_mk -j"$JOBS" $OSYNC modules; then
               echo "::error::parallel modules build failed (jobs=$JOBS)"
               diag
+              if grep -q 'cannot be used against symbol __crc_' "$LOG"; then
+                echo "::error::ABS32 against undefined __crc_* — a genksyms failure left the symbol unversioned"
+                grep -o 'EXPORT symbol "[^"]*"' "$LOG" | sort -u | head -20 || true
+              fi
               echo "::warning::retrying serially so the failing target prints cleanly"
               if ! run_mk -j1 modules; then
                 echo "::error::serial retry failed as well"
@@ -294,6 +309,13 @@ jobs:
               fi
               echo "serial retry succeeded"
             fi
+          fi
+
+          # genksyms gaps are not fatal for us (the module imports none of
+          # them) but they must not pass silently
+          if grep -q 'version generation failed' "$LOG"; then
+            echo "::warning::genksyms could not version these exports (harmless for rtdev, informational):"
+            grep -o 'EXPORT symbol "[^"]*"' "$LOG" | sort -u | head -40 || true
           fi
 
           test -s "$O/Module.symvers" || { echo "empty Module.symvers"; diag; exit 1; }
@@ -307,7 +329,7 @@ jobs:
           set -euo pipefail
           K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
           make -C "$K" O="$O" M="$PWD" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
-            CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CC=clang LD="$KLD" AS="$AS" AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
             KCFLAGS="$KCFLAGS" CONFIG_MODVERSIONS=y modules
           test -s rtdev.ko || { echo "rtdev.ko not produced"; ls -l; exit 1; }
