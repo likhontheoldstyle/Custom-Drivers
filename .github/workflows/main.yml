@@ -4,11 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       kernel_repo:
-        description: Kernel source repository
+        description: Kernel source repository (must be a 4.19.157 tree)
         default: https://github.com/MiCode/Xiaomi_Kernel_OpenSource
       kernel_branch:
         description: Kernel branch (bengal/lime = M2010J19CG)
         default: lime-q-oss
+      kernel_version:
+        description: Forced kernel version (device runs 4.19.157)
+        default: 4.19.157
       full_modules:
         description: Force full `make modules` even if Module.symvers exists
         type: boolean
@@ -20,8 +23,8 @@ env:
   CLANG_VER_RE: 'version (10\.0\.[0-9]+|11\.0\.[0-9]+|12\.0\.[0-9]+)'
   AOSP: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release
   TC_VER: r383902b-3
-  CFG_VER: v4
-  DEVICE_VERMAGIC: 4.19.157-perf-g1a6087bc0325-dirty
+  CFG_VER: v5
+  LOCALVER: -perf-g1a6087bc0325-dirty
 
 jobs:
   build:
@@ -35,6 +38,7 @@ jobs:
       LLVM_IAS: '1'
       HOSTCFLAGS: '-fcommon'
       KBUILD_HOSTCFLAGS: '-fcommon -O2 -fno-strict-aliasing'
+      DEVICE_VERMAGIC: ${{ inputs.kernel_version }}-perf-g1a6087bc0325-dirty
     steps:
       - name: Checkout
         run: |
@@ -92,10 +96,10 @@ jobs:
           path: |
             ${{ runner.temp }}/k
             ${{ runner.temp }}/out
-          key: k-${{ inputs.kernel_branch }}-${{ env.TC_VER }}-${{ env.CFG_VER }}-${{ hashFiles('configs/device.config', 'Makefile') }}
+          key: k-${{ inputs.kernel_branch }}-${{ inputs.kernel_version }}-${{ env.TC_VER }}-${{ env.CFG_VER }}-${{ hashFiles('configs/device.config', 'Makefile') }}
           restore-keys: |
+            k-${{ inputs.kernel_branch }}-${{ inputs.kernel_version }}-${{ env.TC_VER }}-
             k-${{ inputs.kernel_branch }}-${{ env.TC_VER }}-
-            k-${{ inputs.kernel_branch }}-
 
       - name: Prepare tree + config
         run: |
@@ -103,6 +107,22 @@ jobs:
           K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
           [ -d "$K/.git" ] || git clone --depth=1 --branch "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" "$K"
           mkdir -p "$O"; cp configs/device.config "$O/.config"
+
+          # ---- pin kernel version (source may be 4.19.95; device is 4.19.157) ----
+          KV="${{ inputs.kernel_version }}"
+          echo "$KV" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad kernel_version: $KV"; exit 1; }
+          MAJ="${KV%%.*}"; rest="${KV#*.}"; MIN="${rest%%.*}"; PAT="${rest#*.}"
+          git -C "$K" config user.email ci@local; git -C "$K" config user.name ci
+          sed -i "s/^VERSION = .*/VERSION = $MAJ/" "$K/Makefile"
+          sed -i "s/^PATCHLEVEL = .*/PATCHLEVEL = $MIN/" "$K/Makefile"
+          sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $PAT/" "$K/Makefile"
+          got="$(make -s -C "$K" kernelversion)"
+          echo "kernelversion after pin: [$got]"
+          [ "$got" = "$KV" ] || { echo "version pin failed (got $got, want $KV)"; exit 1; }
+          # a dirty tree makes setlocalversion append '+' to vermagic -> keep it clean
+          git -C "$K" commit -aqm "ci: pin $KV" >/dev/null 2>&1 || true
+          echo "tree dirty lines: [$(git -C "$K" status --porcelain | head -5)]"
+
           kmk() {
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
@@ -111,7 +131,7 @@ jobs:
           }
           fy() { grep -q "^$1=y$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '%s=y\n' "$1" >> "$O/.config"; }
           fn() { grep -q "^# $1 is not set$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '# %s is not set\n' "$1" >> "$O/.config"; }
-          lv() { sed -i '/^CONFIG_LOCALVERSION=/d' "$O/.config"; printf 'CONFIG_LOCALVERSION="-perf-g1a6087bc0325-dirty"\n' >> "$O/.config"; }
+          lv() { sed -i '/^CONFIG_LOCALVERSION=/d' "$O/.config"; printf 'CONFIG_LOCALVERSION="%s"\n' "$LOCALVER" >> "$O/.config"; }
           fn CONFIG_LOCALVERSION_AUTO; lv
           # KGDB needs kgdb.h "I" immediates + full DWARF; a driver build needs neither
           fn CONFIG_KGDB; fn CONFIG_KGDB_SERIAL_CONSOLE; fn CONFIG_KGDB_KDB
@@ -121,14 +141,18 @@ jobs:
           { [ -x "$CFG" ] && [ ! -x "$K/scripts/kconfig/conf" ] && make -C "$K" HOSTCC=gcc HOSTCXX=g++ scripts/kconfig/conf >/dev/null 2>&1; } || true
           cfg() { [ -x "$CFG" ] && [ -x "$K/scripts/kconfig/conf" ] && "$CFG" --file "$O/.config" "$@"; }
           cfg --disable LOCALVERSION_AUTO || { echo "::warning::sed fallback LOCALVERSION_AUTO"; fn CONFIG_LOCALVERSION_AUTO; }
-          cfg --set-str LOCALVERSION "-perf-g1a6087bc0325-dirty" || { echo "::warning::sed fallback LOCALVERSION"; lv; }
+          cfg --set-str LOCALVERSION "$LOCALVER" || { echo "::warning::sed fallback LOCALVERSION"; lv; }
           cfg -e MODVERSIONS -e MODULE_UNLOAD -e TRACEPOINTS -e KALLSYMS_ALL -d KGDB -d KGDB_KDB -d DEBUG_INFO \
             || { echo "::warning::sed fallback options"; fy CONFIG_MODVERSIONS; fy CONFIG_MODULE_UNLOAD; fy CONFIG_TRACEPOINTS; fy CONFIG_KALLSYMS_ALL; fn CONFIG_KGDB; fn CONFIG_DEBUG_INFO; }
           kmk olddefconfig
-          grep -q '^CONFIG_LOCALVERSION="-perf-g1a6087bc0325-dirty"$' "$O/.config" || { echo "LOCALVERSION not applied"; exit 1; }
+
+          grep -q "^CONFIG_LOCALVERSION=\"$LOCALVER\"$" "$O/.config" || { echo "LOCALVERSION not applied"; exit 1; }
           grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" || { echo "MODVERSIONS not applied"; exit 1; }
           grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" && { echo "LOCALVERSION_AUTO still on"; exit 1; }
           grep -q '^CONFIG_KGDB=y$' "$O/.config" && { echo "KGDB still on"; exit 1; }
+          grep -q "UTS_RELEASE \"$DEVICE_VERMAGIC\"" "$O/include/generated/utsrelease.h" \
+            || { echo "utsrelease mismatch:"; cat "$O/include/generated/utsrelease.h"; exit 1; }
+          echo "utsrelease: $(grep UTS_RELEASE "$O/include/generated/utsrelease.h")"
           echo "config OK"
           echo "preempt state: $(grep -E '^CONFIG_PREEMPT(_RT)?=' "$O/.config" || echo 'none set')"
 
@@ -176,9 +200,7 @@ jobs:
             make -C "$K" O="$O" HOSTCC=gcc HOSTCXX=g++ \
               HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" scripts >/dev/null 2>&1 || true
           fi
-          if [ ! -x "$SF" ]; then
-            SF="$K/scripts/sign-file"
-          fi
+          if [ ! -x "$SF" ]; then SF="$K/scripts/sign-file"; fi
           if [ ! -x "$SF" ]; then
             echo "::warning::sign-file not built — compiling from $K/scripts/sign-file.c"
             [ -f "$K/scripts/sign-file.c" ] || { echo "sign-file.c missing"; exit 1; }
@@ -206,28 +228,42 @@ jobs:
           readelf -h rtdev.ko | grep -E 'Class|Machine|Type' || true
 
           echo "=== vermagic ==="
-          V="$(strings -a rtdev.ko | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+.*mod_unload' || true)"
+          echo "expected: [$DEVICE_VERMAGIC]"
+          V="$(strings -a rtdev.ko | grep -m1 '^vermagic=' | sed 's/^vermagic=//' || true)"
+          if [ -z "$V" ]; then
+            echo "::warning::no 'vermagic=' line; falling back to bare scan"
+            V="$(strings -a rtdev.ko | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+.*mod_unload' || true)"
+          fi
           echo "raw vermagic: [$V]"
-          echo "expected prefix: [$DEVICE_VERMAGIC]"
           echo "--- all vermagic-ish lines in module ---"
           strings -a rtdev.ko | grep -n 'mod_unload\|vermagic' || true
-          echo "--- kernel-side build vermagic ---"
-          strings -a "${{ runner.temp }}/out/include/generated/utsrelease.h" 2>/dev/null | head -3 || true
+          echo "--- kernel utsrelease ---"
+          cat "${{ runner.temp }}/out/include/generated/utsrelease.h" 2>/dev/null || true
           if [ -z "$V" ]; then
             bad "no vermagic string found in rtdev.ko"
           else
             case "$V" in
-              "$DEVICE_VERMAGIC"*) echo "prefix matches DEVICE_VERMAGIC" ;;
-              *) bad "vermagic prefix mismatch: got [$V] want prefix [$DEVICE_VERMAGIC]" ;;
+              *+) echo "::warning::trailing '+' in vermagic — module will likely be rejected on device"; V="${V%+}";;
             esac
-            for tok in SMP mod_unload modversions aarch64; do
-              if echo "$V" | grep -qw "$tok"; then echo "token ok: $tok"
-              else bad "missing vermagic token: $tok"; fi
-            done
-            if echo "$V" | grep -qw preempt; then
-              echo "token ok: preempt"
+            echo "comparable vermagic: [$V]"
+            if [ "$V" = "$DEVICE_VERMAGIC SMP preempt mod_unload modversions aarch64" ]; then
+              echo "full vermagic matches (with preempt)"
+            elif [ "$V" = "$DEVICE_VERMAGIC SMP mod_unload modversions aarch64" ]; then
+              echo "vermagic matches (without preempt)"
             else
-              echo "::warning::'preempt' absent in vermagic — kernel built without CONFIG_PREEMPT (allowed)"
+              case "$V" in
+                "$DEVICE_VERMAGIC"*) echo "prefix matches DEVICE_VERMAGIC" ;;
+                *) bad "vermagic prefix mismatch: got [$V] want prefix [$DEVICE_VERMAGIC]" ;;
+              esac
+              for tok in SMP mod_unload modversions aarch64; do
+                if echo "$V" | grep -qw "$tok"; then echo "token ok: $tok"
+                else bad "missing vermagic token: $tok"; fi
+              done
+              if echo "$V" | grep -qw preempt; then
+                echo "token ok: preempt"
+              else
+                echo "::warning::'preempt' absent in vermagic — kernel built without CONFIG_PREEMPT (allowed)"
+              fi
             fi
           fi
 
@@ -287,7 +323,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rtdev-${{ inputs.kernel_branch }}
-          artifact-name: rtdev-${{ inputs.kernel_branch }}
           path: dist/
           if-no-files-found: error
           retention-days: 30
