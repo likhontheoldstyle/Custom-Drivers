@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MIT
  * Memory path: get_task_mm + access_process_vm. No text hooks involved.
  */
+#include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/pid.h>
 #include <linux/string.h>
 #include <linux/dcache.h>
