@@ -222,12 +222,32 @@ jobs:
 
       - name: Build kernel side (real Module.symvers)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
           echo "triple=$(clang --target="$CLANG_TRIPLE" -dumpmachine) AS=$AS"
           echo "KCFLAGS=$KCFLAGS  HOSTCFLAGS=$HOSTCFLAGS"
+
+          # Headroom. A clang 4.19 build is memory hungry and the runner is
+          # small, so a hard kill with no message is a real failure mode.
+          if [ ! -e /swapfile ]; then
+            sudo fallocate -l 4G /swapfile 2>/dev/null \
+              || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile >/dev/null 2>&1
+            sudo swapon /swapfile || echo "::warning::swap not enabled"
+          fi
+          free -h || true
+          df -h / "$O" 2>/dev/null || df -h /
+
+          JOBS="$(nproc)"; [ "$JOBS" -gt 4 ] && JOBS=4
+          OSYNC=""
+          make --version 2>/dev/null | head -1 | grep -qE 'GNU Make (4\.[1-9]|[5-9])' && OSYNC="-O"
+          echo "jobs=$JOBS output-sync=[$OSYNC]"
+
           # stale dtc objects were compiled without -fcommon -> force recompile
           rm -f "$O"/scripts/dtc/*.o "$O"/scripts/dtc/dtc 2>/dev/null || true
+
+          LOG="$O/kbuild.log"; : > "$LOG"
           mk() {
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
@@ -235,7 +255,25 @@ jobs:
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
               KCFLAGS="$KCFLAGS" CONFIG_MODVERSIONS=y "$@"
           }
-          mk modules_prepare
+          # tee the full log to disk so the real 'error:' line is never lost
+          # to interleaved -j output, and surface it when something fails
+          run_mk() { set +e; mk "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e; return $rc; }
+          diag() {
+            echo "::group::diagnostics"
+            grep -n -i -m 60 -E 'error:|fatal error|Error [0-9]+$|Killed|No space left|internal compiler error|ld\.lld: error|out of memory|cannot find|No such file' "$LOG" || echo "(no error-like line matched)"
+            echo "--- last 80 log lines ---"
+            tail -n 80 "$LOG"
+            free -h || true
+            df -h / || true
+            echo "::endgroup::"
+          }
+
+          if ! run_mk modules_prepare; then
+            echo "::error::modules_prepare failed"
+            diag
+            exit 1
+          fi
+
           if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] \
              && grep -q '^CONFIG_MODVERSIONS=y$' "$O/include/config/auto.conf" \
              && [ "${{ inputs.full_modules }}" != "true" ]; then
@@ -243,13 +281,26 @@ jobs:
           else
             echo "full modules run (Module.symvers rebuild for real CRCs)"
             rm -f "$O/Module.symvers"
-            mk -j"$(nproc)" modules
+            if ! run_mk -j"$JOBS" $OSYNC modules; then
+              echo "::error::parallel modules build failed (jobs=$JOBS)"
+              diag
+              echo "::warning::retrying serially so the failing target prints cleanly"
+              if ! run_mk -j1 modules; then
+                echo "::error::serial retry failed as well"
+                diag
+                echo "=== full error lines ==="
+                grep -n -i -E 'error:|Killed|No space left' "$LOG" | tail -n 60 || true
+                exit 1
+              fi
+              echo "serial retry succeeded"
+            fi
           fi
-          test -s "$O/Module.symvers" || { echo "empty Module.symvers"; exit 1; }
+
+          test -s "$O/Module.symvers" || { echo "empty Module.symvers"; diag; exit 1; }
           echo "symvers lines: $(wc -l < "$O/Module.symvers")"
-          echo "module_layout CRC in symvers: $(grep -c 'module_layout' "$O/Module.symvers" || true)"
           grep -q 'module_layout' "$O/Module.symvers" \
             || { echo "Module.symvers has no module_layout — CRC source broken"; head -5 "$O/Module.symvers"; exit 1; }
+          echo "module_layout CRC in symvers: $(grep 'module_layout' "$O/Module.symvers" | head -1)"
 
       - name: Build rtdev.ko
         run: |
@@ -274,7 +325,7 @@ jobs:
             grep -c 'module_layout' "$O/Module.symvers" || true
             exit 1
           fi
-          echo "module_layout CRC: $(readelf -p __versions rtdev.ko | grep -A0 module_layout | head -1)"
+          echo "module_layout CRC: $(readelf -p __versions rtdev.ko | grep module_layout | head -1)"
           llvm-strip --strip-debug rtdev.ko
 
       - name: Sign
@@ -405,6 +456,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           for f in rtdev.ko rtdev-loader.sh key.pem; do test -s "$f" || { echo "missing $f"; ls -l; exit 1; }; cp -f "$f" dist/; done
+          tail -n 400 "${{ runner.temp }}/out/kbuild.log" > dist/kbuild-tail.log 2>/dev/null || true
           ls -l dist
 
       - name: Upload
