@@ -19,8 +19,8 @@ env:
   CLANG_ALT: clang-r383902c clang-r365631c
   CLANG_VER_RE: 'version (10\.0\.[0-9]+|11\.0\.[0-9]+|12\.0\.[0-9]+)'
   AOSP: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release
-  TC_VER: r383902b-2
-  CFG_VER: v3
+  TC_VER: r383902b-3
+  CFG_VER: v4
   DEVICE_VERMAGIC: 4.19.157-perf-g1a6087bc0325-dirty
 
 jobs:
@@ -33,6 +33,8 @@ jobs:
       CLANG_TRIPLE: aarch64-linux-gnu-
       LLVM: '1'
       LLVM_IAS: '1'
+      HOSTCFLAGS: '-fcommon'
+      KBUILD_HOSTCFLAGS: '-fcommon -O2 -fno-strict-aliasing'
     steps:
       - name: Checkout
         run: |
@@ -103,7 +105,7 @@ jobs:
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-              HOSTCC=gcc HOSTCXX=g++ "$@"
+              HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" "$@"
           }
           fy() { grep -q "^$1=y$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '%s=y\n' "$1" >> "$O/.config"; }
           fn() { grep -q "^# $1 is not set$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '# %s is not set\n' "$1" >> "$O/.config"; }
@@ -132,12 +134,15 @@ jobs:
           set -euo pipefail
           K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
           echo "triple=$(clang --target="$CLANG_TRIPLE" -dumpmachine) AS=$AS"
-          echo "KCFLAGS=$KCFLAGS"
+          echo "KCFLAGS=$KCFLAGS  HOSTCFLAGS=$HOSTCFLAGS"
+          # stale dtc objects were compiled without -fcommon -> force recompile
+          rm -f "$O"/scripts/dtc/*.o "$O"/scripts/dtc/dtc 2>/dev/null || true
           mk() {
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-              HOSTCC=gcc HOSTCXX=g++ KCFLAGS="$KCFLAGS" "$@"
+              HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
+              KCFLAGS="$KCFLAGS" "$@"
           }
           mk modules_prepare
           if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] && [ "${{ inputs.full_modules }}" != "true" ]; then
@@ -152,7 +157,8 @@ jobs:
           set -euo pipefail
           make -C "${{ runner.temp }}/k" O="${{ runner.temp }}/out" M="$PWD" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
             CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            HOSTCC=gcc HOSTCXX=g++ KCFLAGS="$KCFLAGS" modules
+            HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
+            KCFLAGS="$KCFLAGS" modules
           test -s rtdev.ko || { echo "rtdev.ko not produced"; ls -l; exit 1; }
           llvm-strip --strip-debug rtdev.ko
 
