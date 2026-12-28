@@ -121,11 +121,12 @@ jobs:
           [ "$got" = "$KV" ] || { echo "version pin failed (got $got, want $KV)"; exit 1; }
 
           # ---- stop scripts/setlocalversion from appending '+' ----
-          # It emits '+' whenever the tree is not at a clean annotated tag, and
-          # that lands in UTS_RELEASE. Three independent guards:
+          # It emits '+' whenever the tree is not at a clean annotated tag.
           #   a) commit the pin so the worktree is clean
           #   b) an empty .scmversion short-circuits scm_version() entirely
-          #   c) LOCALVERSION as a make variable skips the probe block
+          # CONFIG_LOCALVERSION stays the ONLY carrier of the suffix; the
+          # LOCALVERSION make variable is deliberately NOT passed, because
+          # kbuild concatenates both and would duplicate the suffix.
           git -C "$K" add -A
           git -C "$K" commit -qm "ci: pin $KV" >/dev/null 2>&1 || true
           : > "$K/.scmversion"
@@ -140,12 +141,14 @@ jobs:
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-              KCFLAGS="$KCFLAGS" LOCALVERSION="$LOCALVER" "$@"
+              KCFLAGS="$KCFLAGS" "$@"
           }
           fy() { grep -q "^$1=y$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '%s=y\n' "$1" >> "$O/.config"; }
           fn() { grep -q "^# $1 is not set$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '# %s is not set\n' "$1" >> "$O/.config"; }
-          lv() { sed -i '/^CONFIG_LOCALVERSION=/d' "$O/.config"; printf 'CONFIG_LOCALVERSION="%s"\n' "$LOCALVER" >> "$O/.config"; }
-          fn CONFIG_LOCALVERSION_AUTO; lv
+          # normalise: drop every prior CONFIG_LOCALVERSION form, then set once
+          lvclear() { sed -i '/^CONFIG_LOCALVERSION=/d;/^# CONFIG_LOCALVERSION is not set$/d' "$O/.config"; }
+          lv() { lvclear; printf 'CONFIG_LOCALVERSION="%s"\n' "$LOCALVER" >> "$O/.config"; }
+          fn CONFIG_LOCALVERSION_AUTO; lvclear
           # KGDB needs kgdb.h "I" immediates + full DWARF; a driver build needs neither
           fn CONFIG_KGDB; fn CONFIG_KGDB_SERIAL_CONSOLE; fn CONFIG_KGDB_KDB
           fn CONFIG_GDB_SCRIPTS; fn CONFIG_DEBUG_INFO; fn CONFIG_DEBUG_INFO_REDUCED
@@ -154,10 +157,17 @@ jobs:
           { [ -x "$CFG" ] && [ ! -x "$K/scripts/kconfig/conf" ] && make -C "$K" HOSTCC=gcc HOSTCXX=g++ scripts/kconfig/conf >/dev/null 2>&1; } || true
           cfg() { [ -x "$CFG" ] && [ -x "$K/scripts/kconfig/conf" ] && "$CFG" --file "$O/.config" "$@"; }
           cfg --disable LOCALVERSION_AUTO || { echo "::warning::sed fallback LOCALVERSION_AUTO"; fn CONFIG_LOCALVERSION_AUTO; }
+          lvclear
           cfg --set-str LOCALVERSION "$LOCALVER" || { echo "::warning::sed fallback LOCALVERSION"; lv; }
           cfg -e MODVERSIONS -e MODULE_UNLOAD -e TRACEPOINTS -e KALLSYMS_ALL -d KGDB -d KGDB_KDB -d DEBUG_INFO \
             || { echo "::warning::sed fallback options"; fy CONFIG_MODVERSIONS; fy CONFIG_MODULE_UNLOAD; fy CONFIG_TRACEPOINTS; fy CONFIG_KALLSYMS_ALL; fn CONFIG_KGDB; fn CONFIG_DEBUG_INFO; }
           kmk olddefconfig
+
+          # exactly one CONFIG_LOCALVERSION line, and it is ours
+          nl="$(grep -c '^CONFIG_LOCALVERSION=' "$O/.config" || true)"
+          echo "CONFIG_LOCALVERSION lines: $nl -> [$(grep '^CONFIG_LOCALVERSION=' "$O/.config" | tr '\n' ' ')]"
+          [ "$nl" = 1 ] || { echo "CONFIG_LOCALVERSION duplicated ($nl)"; exit 1; }
+          grep -q "^CONFIG_LOCALVERSION=\"$LOCALVER\"$" "$O/.config" || { echo "LOCALVERSION not applied"; exit 1; }
 
           # ---- utsrelease.h only exists after prepare ----
           # Force-regenerate it: a stale include/generated or an "up to date"
@@ -178,13 +188,14 @@ jobs:
           UTS="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' "$O/include/generated/utsrelease.h")"
           echo "utsrelease: [$UTS]"
           echo "expected  : [$DEVICE_VERMAGIC]"
+          nloc="$(printf '%s' "$UTS" | grep -o -- "$LOCALVER" | wc -l | tr -d ' ')"
+          [ "$nloc" = 1 ] || { echo "LOCALVERSION appears $nloc time(s) in UTS_RELEASE — duplicated suffix"; exit 1; }
           [ "$UTS" = "$DEVICE_VERMAGIC" ] || {
             echo "utsrelease mismatch (trailing '+' or wrong suffix):"
             cat "$O/include/generated/utsrelease.h"
             exit 1
           }
 
-          grep -q "^CONFIG_LOCALVERSION=\"$LOCALVER\"$" "$O/.config" || { echo "LOCALVERSION not applied"; exit 1; }
           grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" || { echo "MODVERSIONS not applied"; exit 1; }
           grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" && { echo "LOCALVERSION_AUTO still on"; exit 1; }
           grep -q '^CONFIG_KGDB=y$' "$O/.config" && { echo "KGDB still on"; exit 1; }
@@ -204,7 +215,7 @@ jobs:
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-              KCFLAGS="$KCFLAGS" LOCALVERSION="$LOCALVER" "$@"
+              KCFLAGS="$KCFLAGS" "$@"
           }
           mk modules_prepare
           if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] && [ "${{ inputs.full_modules }}" != "true" ]; then
@@ -220,7 +231,7 @@ jobs:
           make -C "${{ runner.temp }}/k" O="${{ runner.temp }}/out" M="$PWD" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
             CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-            KCFLAGS="$KCFLAGS" LOCALVERSION="$LOCALVER" modules
+            KCFLAGS="$KCFLAGS" modules
           test -s rtdev.ko || { echo "rtdev.ko not produced"; ls -l; exit 1; }
           llvm-strip --strip-debug rtdev.ko
 
