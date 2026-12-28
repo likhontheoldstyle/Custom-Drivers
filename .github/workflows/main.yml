@@ -23,7 +23,7 @@ env:
   CLANG_VER_RE: 'version (10\.0\.[0-9]+|11\.0\.[0-9]+|12\.0\.[0-9]+)'
   AOSP: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release
   TC_VER: r383902b-3
-  CFG_VER: v5
+  CFG_VER: v6
   LOCALVER: -perf-g1a6087bc0325-dirty
 
 jobs:
@@ -199,6 +199,24 @@ jobs:
           grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" || { echo "MODVERSIONS not applied"; exit 1; }
           grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" && { echo "LOCALVERSION_AUTO still on"; exit 1; }
           grep -q '^CONFIG_KGDB=y$' "$O/.config" && { echo "KGDB still on"; exit 1; }
+
+          # ---- modpost must see MODVERSIONS through auto.conf ----
+          # scripts/Makefile.modpost decides its -m flag from CONFIG_MODVERSIONS
+          # in include/config/auto.conf, NOT from .config. A stale cached out/
+          # silently yields an empty __versions, so gate it here.
+          if [ ! -f "$O/include/config/auto.conf" ]; then
+            echo "include/config/auto.conf missing after prepare"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_MODVERSIONS=y$' "$O/include/config/auto.conf"; then
+            echo "auto.conf lacks CONFIG_MODVERSIONS — dropping stale Module.symvers and re-running"
+            rm -f "$O/Module.symvers"
+            kmk olddefconfig
+            kmk prepare
+            grep -q '^CONFIG_MODVERSIONS=y$' "$O/include/config/auto.conf" \
+              || { echo "auto.conf still lacks CONFIG_MODVERSIONS"; grep -n MODVERSION "$O/include/config/auto.conf" || true; exit 1; }
+          fi
+          echo "auto.conf MODVERSIONS: $(grep '^CONFIG_MODVERSIONS=' "$O/include/config/auto.conf")"
           echo "config OK"
           echo "preempt state: $(grep -E '^CONFIG_PREEMPT(_RT)?=' "$O/.config" || echo 'none set')"
 
@@ -215,24 +233,48 @@ jobs:
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-              KCFLAGS="$KCFLAGS" "$@"
+              KCFLAGS="$KCFLAGS" CONFIG_MODVERSIONS=y "$@"
           }
           mk modules_prepare
-          if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] && [ "${{ inputs.full_modules }}" != "true" ]; then
+          if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] \
+             && grep -q '^CONFIG_MODVERSIONS=y$' "$O/include/config/auto.conf" \
+             && [ "${{ inputs.full_modules }}" != "true" ]; then
             echo "fast path: modules_prepare only"
           else
+            echo "full modules run (Module.symvers rebuild for real CRCs)"
+            rm -f "$O/Module.symvers"
             mk -j"$(nproc)" modules
           fi
           test -s "$O/Module.symvers" || { echo "empty Module.symvers"; exit 1; }
+          echo "symvers lines: $(wc -l < "$O/Module.symvers")"
+          echo "module_layout CRC in symvers: $(grep -c 'module_layout' "$O/Module.symvers" || true)"
+          grep -q 'module_layout' "$O/Module.symvers" \
+            || { echo "Module.symvers has no module_layout — CRC source broken"; head -5 "$O/Module.symvers"; exit 1; }
 
       - name: Build rtdev.ko
         run: |
           set -euo pipefail
-          make -C "${{ runner.temp }}/k" O="${{ runner.temp }}/out" M="$PWD" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
+          K="${{ runner.temp }}/k"; O="${{ runner.temp }}/out"
+          make -C "$K" O="$O" M="$PWD" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
             CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-            KCFLAGS="$KCFLAGS" modules
+            KCFLAGS="$KCFLAGS" CONFIG_MODVERSIONS=y modules
           test -s rtdev.ko || { echo "rtdev.ko not produced"; ls -l; exit 1; }
+
+          # CRC gate: fail here, not in Auto-verify, with the reason attached
+          if ! readelf -S rtdev.ko | grep -q '__versions'; then
+            echo "no __versions section — modpost ran without -m"
+            echo "auto.conf: $(grep '^CONFIG_MODVERSIONS=' "$O/include/config/auto.conf" || echo missing)"
+            echo "symvers:   $(wc -l < "$O/Module.symvers" 2>/dev/null || echo 0) lines"
+            exit 1
+          fi
+          if ! readelf -p __versions rtdev.ko 2>/dev/null | grep -q 'module_layout'; then
+            echo "module_layout CRC missing from __versions"
+            readelf -p __versions rtdev.ko 2>/dev/null | head -20 || true
+            grep -c 'module_layout' "$O/Module.symvers" || true
+            exit 1
+          fi
+          echo "module_layout CRC: $(readelf -p __versions rtdev.ko | grep -A0 module_layout | head -1)"
           llvm-strip --strip-debug rtdev.ko
 
       - name: Sign
