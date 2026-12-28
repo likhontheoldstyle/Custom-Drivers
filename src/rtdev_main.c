@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  * Transport, device node, sys_call_table data hook, lifecycle.
  */
+#include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
@@ -16,11 +17,14 @@
 #include <asm/syscall.h>
 #include <asm/unistd.h>
 #include <asm/pgtable.h>
+#include <asm/page.h>
 #include <asm/tlbflush.h>
 
 #include "rtdev.h"
 
-extern const rtdev_syscall_fn sys_call_table[];
+/* asm/syscall.h already provides: extern const syscall_fn_t sys_call_table[];
+ * Declaring it again as rtdev_syscall_fn[] would conflict, so we only cast.
+ */
 
 struct rtdev_ksyms rtdev_ks;
 struct mutex rtdev_cmd_mutex;
@@ -94,7 +98,8 @@ int rtdev_page_set_writable(unsigned long addr, bool writable)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
 	__flush_tlb_kernel_pgtable(addr);
 #else
-	flush_tlb_kernel_page(addr);
+	/* arm64 4.19 has no flush_tlb_kernel_page(); range flush flushes all */
+	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
 #endif
 	return 0;
 }
@@ -104,7 +109,8 @@ static int rtdev_install_hook(void)
 	unsigned long slot = (unsigned long)&sys_call_table[__NR_ioctl];
 	int ret;
 
-	rtdev_orig_ioctl = READ_ONCE(sys_call_table[__NR_ioctl]);
+	rtdev_orig_ioctl =
+		(rtdev_syscall_fn)READ_ONCE(sys_call_table[__NR_ioctl]);
 	if (!rtdev_orig_ioctl) return -EINVAL;
 
 	ret = rtdev_page_set_writable(slot, true);
