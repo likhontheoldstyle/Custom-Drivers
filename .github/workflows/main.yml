@@ -119,16 +119,28 @@ jobs:
           got="$(make -s -C "$K" kernelversion)"
           echo "kernelversion after pin: [$got]"
           [ "$got" = "$KV" ] || { echo "version pin failed (got $got, want $KV)"; exit 1; }
-          # a dirty tree makes setlocalversion append '+' to vermagic -> keep it clean
-          git -C "$K" commit -aqm "ci: pin $KV" >/dev/null 2>&1 || true
-          echo "tree dirty lines: [$(git -C "$K" status --porcelain | head -5)]"
+
+          # ---- stop scripts/setlocalversion from appending '+' ----
+          # It emits '+' whenever the tree is not at a clean annotated tag, and
+          # that lands in UTS_RELEASE. Three independent guards:
+          #   a) commit the pin so the worktree is clean
+          #   b) an empty .scmversion short-circuits scm_version() entirely
+          #   c) LOCALVERSION as a make variable skips the probe block
+          git -C "$K" add -A
+          git -C "$K" commit -qm "ci: pin $KV" >/dev/null 2>&1 || true
+          : > "$K/.scmversion"
+          grep -qxF '.scmversion' "$K/.git/info/exclude" 2>/dev/null \
+            || echo '.scmversion' >> "$K/.git/info/exclude"
+          dirty="$(git -C "$K" status --porcelain | head -5)"
+          echo "tree dirty lines: [$dirty]"
+          [ -z "$dirty" ] || echo "::warning::tree still dirty (guarded by .scmversion)"
 
           kmk() {
             make -C "$K" O="$O" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-              KCFLAGS="$KCFLAGS" "$@"
+              KCFLAGS="$KCFLAGS" LOCALVERSION="$LOCALVER" "$@"
           }
           fy() { grep -q "^$1=y$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '%s=y\n' "$1" >> "$O/.config"; }
           fn() { grep -q "^# $1 is not set$" "$O/.config" && return 0; sed -i "/^$1=/d;/^# $1 is not set$/d" "$O/.config"; printf '# %s is not set\n' "$1" >> "$O/.config"; }
@@ -163,9 +175,14 @@ jobs:
             ls -l "$O/include/config/kernel.release" 2>/dev/null || true
             exit 1
           fi
-          grep -q "UTS_RELEASE \"$DEVICE_VERMAGIC\"" "$O/include/generated/utsrelease.h" \
-            || { echo "utsrelease mismatch:"; cat "$O/include/generated/utsrelease.h"; exit 1; }
-          echo "utsrelease: $(grep UTS_RELEASE "$O/include/generated/utsrelease.h")"
+          UTS="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' "$O/include/generated/utsrelease.h")"
+          echo "utsrelease: [$UTS]"
+          echo "expected  : [$DEVICE_VERMAGIC]"
+          [ "$UTS" = "$DEVICE_VERMAGIC" ] || {
+            echo "utsrelease mismatch (trailing '+' or wrong suffix):"
+            cat "$O/include/generated/utsrelease.h"
+            exit 1
+          }
 
           grep -q "^CONFIG_LOCALVERSION=\"$LOCALVER\"$" "$O/.config" || { echo "LOCALVERSION not applied"; exit 1; }
           grep -q '^CONFIG_MODVERSIONS=y$' "$O/.config" || { echo "MODVERSIONS not applied"; exit 1; }
@@ -187,7 +204,7 @@ jobs:
               CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm \
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-              KCFLAGS="$KCFLAGS" "$@"
+              KCFLAGS="$KCFLAGS" LOCALVERSION="$LOCALVER" "$@"
           }
           mk modules_prepare
           if [ -s "$O/Module.symvers" ] && [ -f "$O/include/generated/autoconf.h" ] && [ "${{ inputs.full_modules }}" != "true" ]; then
@@ -203,7 +220,7 @@ jobs:
           make -C "${{ runner.temp }}/k" O="${{ runner.temp }}/out" M="$PWD" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
             CC=clang LD=ld.lld AS="$AS" AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             HOSTCC=gcc HOSTCXX=g++ HOSTCFLAGS="$HOSTCFLAGS" KBUILD_HOSTCFLAGS="$KBUILD_HOSTCFLAGS" \
-            KCFLAGS="$KCFLAGS" modules
+            KCFLAGS="$KCFLAGS" LOCALVERSION="$LOCALVER" modules
           test -s rtdev.ko || { echo "rtdev.ko not produced"; ls -l; exit 1; }
           llvm-strip --strip-debug rtdev.ko
 
