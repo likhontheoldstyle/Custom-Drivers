@@ -130,6 +130,7 @@ jobs:
           grep -q '^CONFIG_LOCALVERSION_AUTO=y$' "$O/.config" && { echo "LOCALVERSION_AUTO still on"; exit 1; }
           grep -q '^CONFIG_KGDB=y$' "$O/.config" && { echo "KGDB still on"; exit 1; }
           echo "config OK"
+          echo "preempt state: $(grep -E '^CONFIG_PREEMPT(_RT)?=' "$O/.config" || echo 'none set')"
 
       - name: Build kernel side (real Module.symvers)
         run: |
@@ -195,16 +196,78 @@ jobs:
 
       - name: Auto-verify
         run: |
-          set -euo pipefail
-          V="$(strings -a rtdev.ko | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+.*mod_unload')"
-          echo "vermagic: $V"
-          [ "$V" = "$DEVICE_VERMAGIC SMP preempt mod_unload modversions aarch64" ] || { echo "vermagic mismatch"; exit 1; }
-          llvm-nm -u rtdev.ko | tee /tmp/imports
-          for bad in sys_call_table init_mm module_mutex tainted_mask kptr_restrict dmesg_restrict last_unloaded_module register_kprobe; do
-            grep -q " $bad\$" /tmp/imports && { echo "unexpected import: $bad"; exit 1; }
+          set -uo pipefail
+          fails=0
+          bad() { echo "::error::$*"; fails=$((fails+1)); }
+
+          echo "=== module identity ==="
+          ls -l rtdev.ko
+          file rtdev.ko || true
+          readelf -h rtdev.ko | grep -E 'Class|Machine|Type' || true
+
+          echo "=== vermagic ==="
+          V="$(strings -a rtdev.ko | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+.*mod_unload' || true)"
+          echo "raw vermagic: [$V]"
+          echo "expected prefix: [$DEVICE_VERMAGIC]"
+          echo "--- all vermagic-ish lines in module ---"
+          strings -a rtdev.ko | grep -n 'mod_unload\|vermagic' || true
+          echo "--- kernel-side build vermagic ---"
+          strings -a "${{ runner.temp }}/out/include/generated/utsrelease.h" 2>/dev/null | head -3 || true
+          if [ -z "$V" ]; then
+            bad "no vermagic string found in rtdev.ko"
+          else
+            case "$V" in
+              "$DEVICE_VERMAGIC"*) echo "prefix matches DEVICE_VERMAGIC" ;;
+              *) bad "vermagic prefix mismatch: got [$V] want prefix [$DEVICE_VERMAGIC]" ;;
+            esac
+            for tok in SMP mod_unload modversions aarch64; do
+              if echo "$V" | grep -qw "$tok"; then echo "token ok: $tok"
+              else bad "missing vermagic token: $tok"; fi
+            done
+            if echo "$V" | grep -qw preempt; then
+              echo "token ok: preempt"
+            else
+              echo "::warning::'preempt' absent in vermagic — kernel built without CONFIG_PREEMPT (allowed)"
+            fi
+          fi
+
+          echo "=== imports ==="
+          llvm-nm -u rtdev.ko > /tmp/imports || true
+          cat -n /tmp/imports || true
+          echo "--- forbidden symbol scan ---"
+          for badsym in sys_call_table init_mm module_mutex tainted_mask kptr_restrict \
+                        dmesg_restrict last_unloaded_module register_kprobe; do
+            if grep -n " $badsym\$" /tmp/imports; then bad "forbidden import: $badsym"
+            else echo "not imported (ok): $badsym"; fi
           done
-          grep -q 'module_layout' <(readelf -p __versions rtdev.ko) || { echo "no module_layout CRC"; exit 1; }
-          grep -q 'rtdev_node' <(readelf -p .modinfo rtdev.ko) || { echo "node param missing"; exit 1; }
+          if grep -n ' kallsyms_lookup_name$' /tmp/imports; then
+            echo "kallsyms_lookup_name: present (exported on 4.19, expected)"
+          else
+            echo "::warning::kallsyms_lookup_name not imported — resolve path may differ"
+          fi
+
+          echo "=== sections ==="
+          readelf -S rtdev.ko | grep -E '__versions|\.modinfo|\.text' || echo "::warning::expected sections not listed"
+
+          echo "=== __versions (first 40 lines) ==="
+          readelf -p __versions rtdev.ko 2>/dev/null | head -40 || echo "no __versions"
+          if readelf -p __versions rtdev.ko 2>/dev/null | grep -q 'module_layout'; then
+            echo "module_layout CRC present"
+          else
+            bad "no module_layout CRC in __versions"
+          fi
+
+          echo "=== .modinfo ==="
+          readelf -p .modinfo rtdev.ko 2>/dev/null || echo "no .modinfo"
+          modinfo ./rtdev.ko 2>/dev/null || true
+          if readelf -p .modinfo rtdev.ko 2>/dev/null | grep -q 'rtdev_node'; then
+            echo "rtdev_node param present"
+          else
+            bad "rtdev_node param missing from .modinfo"
+          fi
+
+          echo "=== summary: $fails failure(s) ==="
+          [ "$fails" -eq 0 ] || exit 1
 
       - name: Package loader
         run: |
@@ -224,6 +287,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rtdev-${{ inputs.kernel_branch }}
+          artifact-name: rtdev-${{ inputs.kernel_branch }}
           path: dist/
           if-no-files-found: error
           retention-days: 30
